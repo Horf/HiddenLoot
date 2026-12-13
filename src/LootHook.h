@@ -233,6 +233,16 @@ namespace LootHook
         RE::TESObjectREFR* target = refPtr.get();
         if (!target) return nullptr;
 
+		// Never hide items outside of menus for healthy, living actors
+        auto actor = target->As<RE::Actor>();
+        if (actor && !actor->IsDead()) {
+            auto state = actor->AsActorState();
+            // If the actor is not dead, not bleeding out, and not unconscious, abort
+            if (!state || (!state->IsBleedingOut() && !state->IsUnconscious() && state->GetLifeState() != RE::ACTOR_LIFE_STATE::kDying)) {
+                return nullptr;
+            }
+        }
+
         // Does the target the player is looking at actually own this item?
         auto base = target->GetBaseObject();
         bool isSpecial = base && (base->Is(RE::FormType::Activator) || (base->Is(RE::FormType::Container) && (target->GetFormID() >> 24) == 0xFF));
@@ -901,6 +911,28 @@ namespace LootHook
                 if (RE::TESObjectREFR::LookupByHandle(handle, refPtr)) {
                     RE::TESObjectREFR* lootTarget = refPtr.get();
                     if (lootTarget) {
+                        // Prevent concurrent inventory iteration during transfers
+                        auto containerMode = containerMenu->GetContainerMode();
+                        auto actor = lootTarget->As<RE::Actor>();
+
+                        // Follower trade mode: Hidden Loot never applies here
+                        if (containerMode == RE::ContainerMenu::ContainerMode::kNPCMode) {
+                            return originalResult;
+                        }
+
+                        // Pickpocket mode: Abort if feature is disabled
+                        if (containerMode == RE::ContainerMenu::ContainerMode::kPickpocket && !Settings::bIncludePickpocket) {
+                            return originalResult;
+                        }
+
+                        // Living, healthy actors: Bypassed unless pickpocketing or knocked out.
+                        if (actor && !actor->IsDead() && containerMode != RE::ContainerMenu::ContainerMode::kPickpocket) {
+                            auto state = actor->AsActorState();
+                            if (!state || (!state->IsBleedingOut() && !state->IsUnconscious() && state->GetLifeState() != RE::ACTOR_LIFE_STATE::kDying)) {
+                                return originalResult;
+                            }
+                        }
+
                         auto base = lootTarget->GetBaseObject();
                         bool isSpecial = base && (base->Is(RE::FormType::Activator) || (base->Is(RE::FormType::Container) && (lootTarget->GetFormID() >> 24) == 0xFF));
 
