@@ -189,11 +189,18 @@ namespace LootHook
             if (found) return true;
         }
 
-        // Skip the item scan for activators/special container (e.g. Ash Piles)
         if (a_allowShortcut) {
-            bool isActivator = base->Is(RE::FormType::Activator);
-            bool isDynamicContainer = base->Is(RE::FormType::Container) && ((a_ref->GetFormID() >> 24) == 0xFF);
-            if (isActivator || isDynamicContainer) return true;
+            // Ash Piles / Ghost Remains have no inventory of their own, the items are stored on the actor the pile points to.
+            // Only check that actor instead of assuming the activator owns every item
+            if (base->Is(RE::FormType::Activator)) {
+                auto const xAsh = a_ref->extraList.GetByType<RE::ExtraAshPileRef>();
+                auto const owner = xAsh ? xAsh->ashPileRef.get() : RE::NiPointer<RE::TESObjectREFR>();
+                return owner && owner.get() != a_ref && ContainerHasItem(owner.get(), a_item, false);
+            }
+
+            // Skip the item scan for special 0xFF containers (e.g. FEC corpse containers)
+            bool const isDynamicContainer = base->Is(RE::FormType::Container) && ((a_ref->GetFormID() >> 24) == 0xFF);
+            if (isDynamicContainer) return true;
         }
 
         return false;
@@ -625,37 +632,47 @@ namespace LootHook
                     }
                 }
 
-                // Caching the last detected Ash Pile to optimize performance
-                static std::unordered_map<RE::FormID, RE::ActorHandle> s_ashPileMap;
-                static std::mutex ashPileMutex;
-
-                // Find the original actor that turned into this ash pile
-                std::lock_guard<std::mutex> lock(ashPileMutex);
-                auto it = s_ashPileMap.find(a_targetRef->GetFormID());
-                if (it != s_ashPileMap.end()) {
-                    // Check if the handle is valid before getting the actor
-                    if (it->second) sourceActor = it->second.get().get();
+                // Ash Piles and Ghost Remains store a direct link to the actor they came from
+                if (auto const xAshPile = a_targetRef->extraList.GetByType<RE::ExtraAshPileRef>()) {
+                    if (auto const owner = xAshPile->ashPileRef.get()) {
+                        sourceActor = owner->As<RE::Actor>();
+                    }
                 }
-                else {
-                    if (auto processLists = RE::ProcessLists::GetSingleton()) {
-                        // Ash Piles don't store their owner directly; scan loaded actors to find who points
-                        // to this specific activator as their "ExtraAshPileRef"
-                        for (uint32_t i = 0; i < processLists->highActorHandles.size(); ++i) {
-                            if (i >= processLists->highActorHandles.size()) break;
-                            RE::ActorHandle handle = processLists->highActorHandles[i];
-                            if (auto loadedActor = handle.get().get()) {
-                                if (auto xAsh = loadedActor->extraList.GetByType<RE::ExtraAshPileRef>()) {
-                                    if (xAsh->ashPileRef.get().get() == a_targetRef) {
-                                        s_ashPileMap[a_targetRef->GetFormID()] = handle;
-                                        sourceActor = loadedActor;
-                                        break;
+
+                // Fallback: Scan loaded actors for the one that turned into this ash pile
+                if (!sourceActor) {
+                    // Caching the last detected Ash Pile to optimize performance
+                    static std::unordered_map<RE::FormID, RE::ActorHandle> s_ashPileMap;
+                    static std::mutex ashPileMutex;
+
+                    // Find the original actor that turned into this ash pile
+                    std::lock_guard<std::mutex> lock(ashPileMutex);
+                    auto it = s_ashPileMap.find(a_targetRef->GetFormID());
+                    if (it != s_ashPileMap.end()) {
+                        // Check if the handle is valid before getting the actor
+                        if (it->second) sourceActor = it->second.get().get();
+                    }
+                    else {
+                        if (auto processLists = RE::ProcessLists::GetSingleton()) {
+                            // If the direct link is missing, scan loaded actors to find who points
+                            // to this specific activator as their "ExtraAshPileRef"
+                            for (uint32_t i = 0; i < processLists->highActorHandles.size(); ++i) {
+                                if (i >= processLists->highActorHandles.size()) break;
+                                RE::ActorHandle handle = processLists->highActorHandles[i];
+                                if (auto loadedActor = handle.get().get()) {
+                                    if (auto xAsh = loadedActor->extraList.GetByType<RE::ExtraAshPileRef>()) {
+                                        if (xAsh->ashPileRef.get().get() == a_targetRef) {
+                                            s_ashPileMap[a_targetRef->GetFormID()] = handle;
+                                            sourceActor = loadedActor;
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
+                        if (!sourceActor) s_ashPileMap[a_targetRef->GetFormID()] = RE::ActorHandle();
+                        if (s_ashPileMap.size() > 20) s_ashPileMap.clear();
                     }
-                    if (!sourceActor) s_ashPileMap[a_targetRef->GetFormID()] = RE::ActorHandle();
-                    if (s_ashPileMap.size() > 20) s_ashPileMap.clear();
                 }
 
                 // If a dead actor explicitly points to this container, it is 100% a corpse!
@@ -887,12 +904,17 @@ namespace LootHook
         if (!ui) return true;
 
         // UI Context check
-        if (ui->IsMenuOpen(RE::InventoryMenu::MENU_NAME) ||
-            ui->IsMenuOpen(RE::MagicMenu::MENU_NAME) ||
-            ui->IsMenuOpen(RE::FavoritesMenu::MENU_NAME) ||
-            ui->IsMenuOpen(RE::BarterMenu::MENU_NAME) ||
-            ui->IsMenuOpen(RE::CraftingMenu::MENU_NAME) ||
-            ui->IsMenuOpen(RE::GiftMenu::MENU_NAME)) {
+        // GetMenu instead of IsMenuOpen: item lists are built while the menu is still opening,
+        // before IsMenuOpen returns true (same reason as for the ContainerMenu below)
+        auto const isMenuPresent = [ui](std::string_view const a_name) {
+            return ui->GetMenu(a_name).get() != nullptr;
+        };
+        if (isMenuPresent(RE::InventoryMenu::MENU_NAME) ||
+            isMenuPresent(RE::MagicMenu::MENU_NAME) ||
+            isMenuPresent(RE::FavoritesMenu::MENU_NAME) ||
+            isMenuPresent(RE::BarterMenu::MENU_NAME) ||
+            isMenuPresent(RE::CraftingMenu::MENU_NAME) ||
+            isMenuPresent(RE::GiftMenu::MENU_NAME)) {
             return true;
         }
 
